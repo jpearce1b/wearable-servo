@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111111">
+  <title>Wearable Servo</title>
+
+  <style>
+    :root {
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      background: #111;
+      color: #fff;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+
+    .panel {
+      width: min(100%, 440px);
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 34px;
+      letter-spacing: -1px;
+    }
+
+    .status {
+      margin: 0 0 20px;
+      min-height: 24px;
+      color: #aaa;
+      font-size: 16px;
+    }
+
+    button {
+      width: 100%;
+      min-height: 68px;
+      border: 0;
+      border-radius: 16px;
+      margin: 7px 0;
+      font-size: 20px;
+      font-weight: 750;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: .35;
+      cursor: default;
+    }
+
+    #connect  { background: #fff; color: #111; }
+    #start    { background: #d8ffd8; color: #111; }
+    #stop     { background: #ffd8d8; color: #111; }
+    #winddown { background: #ffe9bd; color: #111; }
+    #timed    { background: #d8e5ff; color: #111; }
+
+    .timed-box {
+      margin-top: 18px;
+      padding: 16px;
+      border: 1px solid #333;
+      border-radius: 18px;
+      background: #181818;
+    }
+
+    .timed-title {
+      font-size: 17px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    .time-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    label {
+      display: block;
+      color: #aaa;
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+
+    input {
+      width: 100%;
+      min-height: 56px;
+      border: 1px solid #444;
+      border-radius: 12px;
+      background: #0d0d0d;
+      color: #fff;
+      padding: 10px 14px;
+      font-size: 22px;
+      text-align: center;
+    }
+
+    .small {
+      color: #888;
+      font-size: 13px;
+      line-height: 1.45;
+      margin-top: 16px;
+    }
+
+    .countdown {
+      margin: 14px 0 4px;
+      min-height: 25px;
+      font-size: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+
+<body>
+  <main class="panel">
+    <h1>Wearable Servo</h1>
+    <p id="status" class="status">Not connected</p>
+
+    <button id="connect">CONNECT</button>
+
+    <button id="start" disabled>START</button>
+    <button id="stop" disabled>STOP</button>
+    <button id="winddown" disabled>WIND-DOWN</button>
+
+    <div class="timed-box">
+      <div class="timed-title">Timed Start</div>
+
+      <div class="time-row">
+        <div>
+          <label for="minutes">Minutes</label>
+          <input id="minutes" type="number" inputmode="numeric" min="0" value="1">
+        </div>
+
+        <div>
+          <label for="seconds">Seconds</label>
+          <input id="seconds" type="number" inputmode="numeric" min="0" max="59" value="0">
+        </div>
+      </div>
+
+      <button id="timed" disabled>START FOR SET TIME</button>
+      <div id="countdown" class="countdown"></div>
+    </div>
+
+    <div class="small">
+      START = default speed (1607 µs), continuous<br>
+      STOP = immediate stop (1520 µs)<br>
+      WIND-DOWN = gradual 20-second stop<br>
+      TIMED START = run for selected time, then 20-second wind-down
+    </div>
+  </main>
+
+<script>
+const SERVICE_UUID      = '7d65d5b0-3b2e-4fe1-8f9f-80d8650b0001';
+const COMMAND_CHAR_UUID = '7d65d5b0-3b2e-4fe1-8f9f-80d8650b0002';
+
+let device = null;
+let commandCharacteristic = null;
+
+let uiTimer = null;
+let timedRunRemaining = 0;
+let windDownRemaining = 0;
+let timerPhase = '';
+
+const statusEl = document.getElementById('status');
+const countdownEl = document.getElementById('countdown');
+
+const connectButton = document.getElementById('connect');
+const startButton = document.getElementById('start');
+const stopButton = document.getElementById('stop');
+const winddownButton = document.getElementById('winddown');
+const timedButton = document.getElementById('timed');
+
+const minutesInput = document.getElementById('minutes');
+const secondsInput = document.getElementById('seconds');
+
+function setConnected(connected) {
+  startButton.disabled = !connected;
+  stopButton.disabled = !connected;
+  winddownButton.disabled = !connected;
+  timedButton.disabled = !connected;
+  connectButton.textContent = connected ? 'CONNECTED' : 'CONNECT';
+}
+
+function clearUiTimer() {
+  if (uiTimer) {
+    clearInterval(uiTimer);
+    uiTimer = null;
+  }
+
+  timerPhase = '';
+  timedRunRemaining = 0;
+  windDownRemaining = 0;
+  countdownEl.textContent = '';
+}
+
+function formatTime(totalSeconds) {
+  totalSeconds = Math.max(0, totalSeconds);
+
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function startWindDownCountdown() {
+  clearUiTimer();
+
+  timerPhase = 'winddown';
+  windDownRemaining = 20;
+
+  countdownEl.textContent = `Winding down: ${formatTime(windDownRemaining)}`;
+
+  uiTimer = setInterval(() => {
+    windDownRemaining--;
+
+    if (windDownRemaining <= 0) {
+      clearInterval(uiTimer);
+      uiTimer = null;
+      countdownEl.textContent = 'Stopped';
+      statusEl.textContent = 'Stopped';
+      return;
+    }
+
+    countdownEl.textContent = `Winding down: ${formatTime(windDownRemaining)}`;
+  }, 1000);
+}
+
+function startTimedCountdown(totalSeconds) {
+  clearUiTimer();
+
+  timerPhase = 'timed';
+  timedRunRemaining = totalSeconds;
+
+  countdownEl.textContent =
+    `Running: ${formatTime(timedRunRemaining)} remaining`;
+
+  uiTimer = setInterval(() => {
+
+    if (timerPhase === 'timed') {
+      timedRunRemaining--;
+
+      if (timedRunRemaining <= 0) {
+        timerPhase = 'winddown';
+        windDownRemaining = 20;
+
+        countdownEl.textContent =
+          `Winding down: ${formatTime(windDownRemaining)}`;
+
+        return;
+      }
+
+      countdownEl.textContent =
+        `Running: ${formatTime(timedRunRemaining)} remaining`;
+    }
+
+    else if (timerPhase === 'winddown') {
+      windDownRemaining--;
+
+      if (windDownRemaining <= 0) {
+        clearInterval(uiTimer);
+        uiTimer = null;
+        timerPhase = '';
+
+        countdownEl.textContent = 'Stopped';
+        statusEl.textContent = 'Stopped';
+        return;
+      }
+
+      countdownEl.textContent =
+        `Winding down: ${formatTime(windDownRemaining)}`;
+    }
+
+  }, 1000);
+}
+
+function disconnected() {
+  commandCharacteristic = null;
+  clearUiTimer();
+  statusEl.textContent = 'Disconnected';
+  setConnected(false);
+}
+
+async function connectBLE() {
+  try {
+    if (!navigator.bluetooth) {
+      throw new Error(
+        'Web Bluetooth is unavailable. Open this page in Bluefy on iPhone.'
+      );
+    }
+
+    statusEl.textContent = 'Choose “Wearable Servo”…';
+
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }]
+    });
+
+    device.addEventListener(
+      'gattserverdisconnected',
+      disconnected
+    );
+
+    statusEl.textContent = 'Connecting…';
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+
+    commandCharacteristic =
+      await service.getCharacteristic(COMMAND_CHAR_UUID);
+
+    statusEl.textContent =
+      `Connected to ${device.name || 'Wearable Servo'}`;
+
+    setConnected(true);
+  }
+  catch (error) {
+    console.error(error);
+    statusEl.textContent = error.message || 'Connection failed';
+    setConnected(false);
+  }
+}
+
+async function sendCommand(command) {
+  if (!commandCharacteristic) {
+    statusEl.textContent = 'Connect first';
+    return false;
+  }
+
+  try {
+    const data = new TextEncoder().encode(command);
+
+    if (commandCharacteristic.writeValueWithoutResponse) {
+      await commandCharacteristic.writeValueWithoutResponse(data);
+    }
+    else {
+      await commandCharacteristic.writeValue(data);
+    }
+
+    return true;
+  }
+  catch (error) {
+    console.error(error);
+    statusEl.textContent = 'Command failed';
+    return false;
+  }
+}
+
+connectButton.addEventListener('click', connectBLE);
+
+startButton.addEventListener('click', async () => {
+  if (await sendCommand('START')) {
+    clearUiTimer();
+    statusEl.textContent = 'Running at default speed';
+  }
+});
+
+stopButton.addEventListener('click', async () => {
+  if (await sendCommand('STOP')) {
+    clearUiTimer();
+    statusEl.textContent = 'Stopped immediately';
+  }
+});
+
+winddownButton.addEventListener('click', async () => {
+  if (await sendCommand('WINDDOWN')) {
+    statusEl.textContent = '20-second wind-down';
+    startWindDownCountdown();
+  }
+});
+
+timedButton.addEventListener('click', async () => {
+  let minutes = parseInt(minutesInput.value || '0', 10);
+  let seconds = parseInt(secondsInput.value || '0', 10);
+
+  if (minutes < 0) minutes = 0;
+  if (seconds < 0) seconds = 0;
+  if (seconds > 59) seconds = 59;
+
+  minutesInput.value = minutes;
+  secondsInput.value = seconds;
+
+  const totalSeconds = (minutes * 60) + seconds;
+
+  if (totalSeconds <= 0) {
+    statusEl.textContent = 'Enter a time greater than 0 seconds';
+    return;
+  }
+
+  if (await sendCommand(`TIMED:${totalSeconds}`)) {
+    statusEl.textContent =
+      `Timed run started: ${formatTime(totalSeconds)}`;
+
+    startTimedCountdown(totalSeconds);
+  }
+});
+</script>
+</body>
+</html>
