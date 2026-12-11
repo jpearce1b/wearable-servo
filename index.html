@@ -61,6 +61,26 @@
     #stop     { background: #ffd8d8; color: #111; }
     #winddown { background: #ffe9bd; color: #111; }
     #timed    { background: #d8e5ff; color: #111; }
+    #speeddown { background: #e7dcff; color: #111; }
+    #speedup   { background: #d8eaff; color: #111; }
+
+    .speed-controls {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .speed-controls button {
+      font-size: 16px;
+    }
+
+    .speed-readout {
+      margin: 2px 0 12px;
+      color: #ccc;
+      text-align: center;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
 
     .timed-box {
       margin-top: 18px;
@@ -126,6 +146,11 @@
     <button id="connect">CONNECT</button>
 
     <button id="start" disabled>START</button>
+    <div class="speed-controls">
+      <button id="speeddown" disabled>SLOW DOWN</button>
+      <button id="speedup" disabled>SPEED UP</button>
+    </div>
+    <p id="speed-readout" class="speed-readout">Pulse: stopped (1520 µs)</p>
     <button id="stop" disabled>STOP</button>
     <button id="winddown" disabled>WIND-DOWN</button>
 
@@ -150,6 +175,7 @@
 
     <div class="small">
       START = default speed (1607 µs), continuous<br>
+      SPEED UP / SLOW DOWN = 10 µs per tap (1520–1700 µs)<br>
       STOP = immediate stop (1520 µs)<br>
       WIND-DOWN = gradual 20-second stop<br>
       TIMED START = run for selected time, then 20-second wind-down
@@ -167,6 +193,14 @@ let uiTimer = null;
 let timedRunRemaining = 0;
 let windDownRemaining = 0;
 let timerPhase = '';
+let isConnected = false;
+let motorActive = false;
+let selectedPulse = 1520;
+
+const RUN_PULSE = 1607;
+const STOP_PULSE = 1520;
+const MAX_RUN_PULSE = 1700;
+const SPEED_STEP = 10;
 
 const statusEl = document.getElementById('status');
 const countdownEl = document.getElementById('countdown');
@@ -176,16 +210,35 @@ const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const winddownButton = document.getElementById('winddown');
 const timedButton = document.getElementById('timed');
+const speedDownButton = document.getElementById('speeddown');
+const speedUpButton = document.getElementById('speedup');
+const speedReadout = document.getElementById('speed-readout');
 
 const minutesInput = document.getElementById('minutes');
 const secondsInput = document.getElementById('seconds');
 
 function setConnected(connected) {
+  isConnected = connected;
+  if (!connected) motorActive = false;
   startButton.disabled = !connected;
   stopButton.disabled = !connected;
   winddownButton.disabled = !connected;
   timedButton.disabled = !connected;
+  speedDownButton.disabled = !connected || !motorActive;
+  speedUpButton.disabled = !connected || !motorActive;
   connectButton.textContent = connected ? 'CONNECTED' : 'CONNECT';
+}
+
+function setMotorActive(active) {
+  motorActive = active;
+  speedDownButton.disabled = !isConnected || !active;
+  speedUpButton.disabled = !isConnected || !active;
+}
+
+function updateSpeedReadout() {
+  speedReadout.textContent = selectedPulse <= STOP_PULSE
+    ? `Pulse: stopped (${STOP_PULSE} µs)`
+    : `Current pulse: ${selectedPulse} µs`;
 }
 
 function clearUiTimer() {
@@ -211,6 +264,7 @@ function formatTime(totalSeconds) {
 
 function startWindDownCountdown() {
   clearUiTimer();
+  setMotorActive(false);
 
   timerPhase = 'winddown';
   windDownRemaining = 20;
@@ -225,6 +279,8 @@ function startWindDownCountdown() {
       uiTimer = null;
       countdownEl.textContent = 'Stopped';
       statusEl.textContent = 'Stopped';
+      selectedPulse = STOP_PULSE;
+      updateSpeedReadout();
       return;
     }
 
@@ -249,6 +305,7 @@ function startTimedCountdown(totalSeconds) {
       if (timedRunRemaining <= 0) {
         timerPhase = 'winddown';
         windDownRemaining = 20;
+        setMotorActive(false);
 
         countdownEl.textContent =
           `Winding down: ${formatTime(windDownRemaining)}`;
@@ -270,6 +327,8 @@ function startTimedCountdown(totalSeconds) {
 
         countdownEl.textContent = 'Stopped';
         statusEl.textContent = 'Stopped';
+        selectedPulse = STOP_PULSE;
+        updateSpeedReadout();
         return;
       }
 
@@ -317,7 +376,10 @@ async function connectBLE() {
     statusEl.textContent =
       `Connected to ${device.name || 'Wearable Servo'}`;
 
+    selectedPulse = STOP_PULSE;
+    updateSpeedReadout();
     setConnected(true);
+    setMotorActive(false);
   }
   catch (error) {
     console.error(error);
@@ -356,6 +418,9 @@ connectButton.addEventListener('click', connectBLE);
 startButton.addEventListener('click', async () => {
   if (await sendCommand('START')) {
     clearUiTimer();
+    selectedPulse = RUN_PULSE;
+    updateSpeedReadout();
+    setMotorActive(true);
     statusEl.textContent = 'Running at default speed';
   }
 });
@@ -363,8 +428,42 @@ startButton.addEventListener('click', async () => {
 stopButton.addEventListener('click', async () => {
   if (await sendCommand('STOP')) {
     clearUiTimer();
+    selectedPulse = STOP_PULSE;
+    updateSpeedReadout();
+    setMotorActive(false);
     statusEl.textContent = 'Stopped immediately';
   }
+});
+
+async function adjustSpeed(command, change) {
+  if (!motorActive) {
+    statusEl.textContent = 'Press START before adjusting speed';
+    return;
+  }
+
+  if (await sendCommand(command)) {
+    selectedPulse = Math.max(
+      STOP_PULSE,
+      Math.min(MAX_RUN_PULSE, selectedPulse + change)
+    );
+    updateSpeedReadout();
+
+    if (selectedPulse <= STOP_PULSE) {
+      clearUiTimer();
+      setMotorActive(false);
+      statusEl.textContent = 'Stopped at minimum speed';
+    } else {
+      statusEl.textContent = `Speed set to ${selectedPulse} µs`;
+    }
+  }
+}
+
+speedDownButton.addEventListener('click', () => {
+  adjustSpeed('SLOWER', -SPEED_STEP);
+});
+
+speedUpButton.addEventListener('click', () => {
+  adjustSpeed('FASTER', SPEED_STEP);
 });
 
 winddownButton.addEventListener('click', async () => {
@@ -393,6 +492,9 @@ timedButton.addEventListener('click', async () => {
   }
 
   if (await sendCommand(`TIMED:${totalSeconds}`)) {
+    selectedPulse = RUN_PULSE;
+    updateSpeedReadout();
+    setMotorActive(true);
     statusEl.textContent =
       `Timed run started: ${formatTime(totalSeconds)}`;
 
